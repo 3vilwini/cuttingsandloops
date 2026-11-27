@@ -4,10 +4,11 @@
 
 import { playhtml } from "https://unpkg.com/playhtml";
 // UPLOAD_ENDPOINT is the deployed Worker (upload-worker/worker.js) that streams uploads into R2
-import { UPLOAD_ENDPOINT, startNewGarden, registerGarden, startPresence } from "./gardens.js?v=20261127a";
-import { FIELD_W, FIELD_H, drawFieldPattern } from "./field.js?v=20261127a";
+import { UPLOAD_ENDPOINT, startNewGarden, registerGarden, startPresence } from "./gardens.js?v=20261127b";
+import { FIELD_W, FIELD_H, drawFieldPattern } from "./field.js?v=20261127b";
 // temporary: back up / restore a garden (open it with #backup on the end of the URL)
-import { setupBackup } from "./backup.js?v=20261127a";
+import { setupBackup } from "./backup.js?v=20261127b";
+import { playableCopy } from "./aiff.js?v=20261127b";
 
 const TAG_BANK = ["sunny","ambient","delicious","rainy","fuzzy","low bpm","lush","blooming","squishy","pop"];
 const MAX_TAGS = 3;
@@ -775,7 +776,6 @@ function connectChannels(){
   metaChannel = playhtml.createPageData("garden-meta", garden.meta);
   garden.meta = metaChannel.getData();
   applyMetaToUI();
-  registerCurrentGarden(true);   // fill-only: puts this garden on the index with its colors the first time anyone opens it
   metaChannel.onUpdate(data => { garden.meta = data; applyMetaToUI(); });
 
   // tag-press easter egg — see checkTagPresses 
@@ -786,6 +786,10 @@ function connectChannels(){
   garden.seeds = seedsChannel.getData();
   onSeedsChanged();
   seedsChannel.onUpdate(data => { garden.seeds = data; onSeedsChanged(); });
+
+  // after plants, settings and seeds have all loaded, so the counts are right.
+  // fill-only: puts this garden on the index with its colors the first time anyone opens it
+  registerCurrentGarden(true);
 
   preloadGardenAudio();
 
@@ -976,7 +980,8 @@ function renderSeedList(){
       seedListPlaying = { audioEl, btn: play, progress };
     });
     const dl = document.createElement("a");
-    const seedKey = new URL(seed.audioRef).pathname.replace(/^\//, "");
+    // downloadRef is the original upload, when what plays is a converted copy of it (AIFF)
+    const seedKey = new URL(seed.downloadRef || seed.audioRef).pathname.replace(/^\//, "");
     dl.href = `${UPLOAD_ENDPOINT}/download/${seedKey}`;
     dl.download = `${seed.title} - ${seed.artist}`;
     dl.textContent = "⤓";
@@ -986,6 +991,7 @@ function renderSeedList(){
       const ok = await confirmDialog(`delete "${seed.title} - ${seed.artist}"? this can't be undone.`);
       if(!ok) return;
       deleteR2File(seed.audioRef);
+      deleteR2File(seed.downloadRef);
       delete garden.seeds[i];
       seedsChannel?.setData(draft => { delete draft[i]; });
       scheduleRegisterCurrentGarden();   // the index sizes its card by how many seeds/plants
@@ -1063,6 +1069,9 @@ newGardenBtn?.addEventListener("click", async () => {
    FILE LABEL / PLANT DRAWING SPACE — css "file label" + "plant drawing space"
    ୨ৎ ˖᯽ ݁˖ જ ˚ ༘♡ ⋆｡˚ ੈ✩‧₊˚⋆˚❀ ༉ ‧₊˚.୨ৎ ˖᯽ ݁˖ જ ˚ ༘♡ ⋆｡˚ ੈ✩‧₊˚⋆˚❀ ༉ ‧₊˚. */
 
+// shown in place of the file name when an AIFF is a kind aiff.js can't convert
+const UNREADABLE_AIFF = "can't read this AIFF ~ re-export it as uncompressed AIFF or WAV";
+
 // streams a file straight to the Worker, which writes it into R2 and hands back public URL
 async function uploadSeedFile(file, key){
   if(!UPLOAD_ENDPOINT) throw new Error("UPLOAD_ENDPOINT not configured");
@@ -1072,7 +1081,9 @@ async function uploadSeedFile(file, key){
       "Content-Type": file.type || "application/octet-stream",
       "X-Garden-Id": garden.id,
       "X-Slot-Index": String(key),
-      "X-File-Name": file.name,
+      // headers can't carry characters like ’ – or emoji (the upload would fail),
+      // so clean the name here the same way the Worker does
+      "X-File-Name": file.name.replace(/[^\w.\-]+/g, "_"),
     },
     body: file,
   });
@@ -1152,12 +1163,30 @@ confirmCancelBtn.addEventListener("click", () => hideConfirmDialog(false));
 sSaveBtn.addEventListener("click", async () => {
   sSaveBtn.disabled = true; sSaveBtn.textContent = "adding…";
   const slot = pendingSeedSlot;
-  const audioRef = await uploadSeedFile(seedDraftFile, `seeds/${slot}`).catch(err => {
+  const file = seedDraftFile;
+  let wav;
+  try {
+    wav = await playableCopy(file);
+  } catch(err) {
+    console.warn("couldn't convert this AIFF:", err);
+    sFileLabelText.textContent = UNREADABLE_AIFF;
+    sSaveBtn.textContent = "add seed";   // stays disabled until another file is picked
+    return;
+  }
+  // an AIFF is stored twice: the original to download, and a WAV copy to play
+  let downloadRef;
+  const audioRef = await (async () => {
+    if(wav) downloadRef = await uploadSeedFile(file, `seeds/${slot}`);
+    return uploadSeedFile(wav || file, `seeds/${slot}`);
+  })().catch(err => {
     console.warn("seed upload failed, falling back to a local-only blob URL:", err);
-    return URL.createObjectURL(seedDraftFile);
+    deleteR2File(downloadRef);
+    downloadRef = undefined;
+    return URL.createObjectURL(wav || file);
   });
   localSeedAudioRefs[slot] = audioRef;
   const seed = { title: sTitle.value.trim(), artist: sArtist.value.trim(), audioRef };
+  if(downloadRef) seed.downloadRef = downloadRef;
   garden.seeds[slot] = seed;
   seedsChannel?.setData(draft => { draft[slot] = seed; });
   scheduleRegisterCurrentGarden();   // the index sizes its card by how many seeds/plants
@@ -1541,9 +1570,19 @@ pSaveBtn.addEventListener("click", async () => {
 
   let audioRef = existing?.audioRef;
   if(plantDraftFile){
-    audioRef = await uploadSeedFile(plantDraftFile, `plants/${plantId}`).catch(err => {
+    // plants aren't downloadable, so an AIFF only needs its playable WAV copy
+    let file;
+    try {
+      file = await playableCopy(plantDraftFile) || plantDraftFile;
+    } catch(err) {
+      console.warn("couldn't convert this AIFF:", err);
+      pFileLabelText.textContent = UNREADABLE_AIFF;
+      pSaveBtn.textContent = isEdit ? "save" : "plant";   // stays disabled until the file or form changes
+      return;
+    }
+    audioRef = await uploadSeedFile(file, `plants/${plantId}`).catch(err => {
       console.warn("plant upload failed, falling back to a local-only blob URL:", err);
-      return URL.createObjectURL(plantDraftFile);
+      return URL.createObjectURL(file);
     });
     localPlantAudioRefs[plantId] = audioRef;
   }
