@@ -4,8 +4,10 @@
 
 import { playhtml } from "https://unpkg.com/playhtml";
 // UPLOAD_ENDPOINT is the deployed Worker (upload-worker/worker.js) that streams uploads into R2
-import { UPLOAD_ENDPOINT, startNewGarden, registerGarden, startPresence } from "./gardens.js?v=20261119u";
-import { FIELD_W, FIELD_H, drawFieldPattern } from "./field.js?v=20261119u";
+import { UPLOAD_ENDPOINT, startNewGarden, registerGarden, startPresence } from "./gardens.js?v=20261127a";
+import { FIELD_W, FIELD_H, drawFieldPattern } from "./field.js?v=20261127a";
+// temporary: back up / restore a garden (open it with #backup on the end of the URL)
+import { setupBackup } from "./backup.js?v=20261127a";
 
 const TAG_BANK = ["sunny","ambient","delicious","rainy","fuzzy","low bpm","lush","blooming","squishy","pop"];
 const MAX_TAGS = 3;
@@ -786,6 +788,23 @@ function connectChannels(){
   seedsChannel.onUpdate(data => { garden.seeds = data; onSeedsChanged(); });
 
   preloadGardenAudio();
+
+  setupBackup({
+    gardenId: currentGardenId,
+    channels: { meta: metaChannel, plants: plantSlotsChannel, seeds: seedsChannel },
+    onRestored: reloadFromChannels,
+  });
+}
+
+// temporary, for backup.js: redraws everything after a backup is loaded in
+function reloadFromChannels(){
+  garden.plants = plantSlotsChannel.getData();
+  garden.meta = metaChannel.getData();
+  garden.seeds = seedsChannel.getData();
+  applyMetaToUI();
+  renderPlantSlots();
+  onSeedsChanged();
+  registerCurrentGarden();   // so the index shows the restored garden
 }
 
 function onSeedsChanged(){
